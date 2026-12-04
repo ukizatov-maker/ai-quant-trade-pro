@@ -23,15 +23,18 @@ def learn(symbol,d,candidate):
   candles=sorted(zip(d['time'],d['high'],d['low']))
   for created,side,sl,tp in pending:
    outcome=None
+   expected=created
    for ts,hi,lo in candles:
     ts=int(ts);hi=float(hi);lo=float(lo)
     if ts<created or ts+60>now:continue
     if ts>=created+3600:outcome='TIMEOUT';break
+    if ts!=expected:outcome='DATA_GAP';break
+    expected+=60
     stop=lo<=sl if side=='LONG' else hi>=sl
     target=hi>=tp if side=='LONG' else lo<=tp
     if stop or target:
      outcome='AMBIGUOUS' if stop and target else 'SL' if stop else 'TP';break
-   if not outcome and now>=created+3660:outcome='TIMEOUT'
+   if not outcome and now>=created+3660:outcome='TIMEOUT' if expected>=created+3600 else 'DATA_GAP'
    if outcome:db.execute("UPDATE journal SET outcome=? WHERE symbol=? AND created=?",(outcome,symbol,created))
   if candidate:
    bucket=candidate['side']+(' strong' if candidate['score']>=2 else ' normal')
@@ -70,13 +73,23 @@ def scan(t):
   avgvol=sum(x[5] for x in candles[-21:-1])/20
   rv=candles[-1][5]/avgvol if avgvol>0 else 0
   if rv<0.8:return None
+  # Refresh ticker for the individual candidate, not the start of a long market sweep.
+  fresh=get('ticker',{'symbol':s})
+  if isinstance(fresh,list):fresh=next((x for x in fresh if x.get('symbol')==s),{})
+  if float(fresh.get('amount24') or 0)<=400000:return None
+  t=fresh
   live=float(t.get('lastPrice') or 0)
   if live<=0 or abs(live-p)>atr:return None
   bid=float(t.get('bid1') or 0);ask=float(t.get('ask1') or 0)
-  if bid>0 and ask>=bid and (ask-bid)/live>.0015:return None
+  if not (bid>0 and ask>=bid) or (ask-bid)/live>.0015:return None
   risk=max(atr*1.5,p*.003)
-  p=live
-  return learn(s,d,{'symbol':s,'side':'LONG' if side==1 else 'SHORT','entry':p,'sl':p-side*risk,'tp':p+side*risk*2,'score':round(abs(e9-e50)/atr,2),'rsi':round(rsi,1),'relative_volume':round(rv,2),'timestamp':now})
+  p=ask if side==1 else bid
+  # Conservative illustrative round-trip friction, not an exchange fee quote.
+  friction=p*.0015+(ask-bid)
+  net_rr=(2*risk-friction)/(risk+friction)
+  if net_rr<1.2:return None
+  if p-side*risk<=0 or p+side*risk*3<=0:return None
+  return learn(s,d,{'symbol':s,'side':'LONG' if side==1 else 'SHORT','entry':p,'sl':p-side*risk,'tp':p+side*risk*2,'score':round(abs(e9-e50)/atr,2),'rsi':round(rsi,1),'relative_volume':round(rv,2),'timestamp':int(time.time()),'net_rr':round(net_rr,2),'turnover':float(t['amount24'])})
  except Exception as e:
   print('Kline error',t.get('symbol'),str(e),flush=True)
   return None
@@ -85,13 +98,18 @@ def loop():
   try:
    tick=get('ticker'); tick=[x for x in tick if x['symbol'].endswith('_USDT') and float(x.get('amount24') or 0)>400000]
    tick.sort(key=lambda x:float(x.get('amount24',0)),reverse=True)
-   rows=[]
-   state.update(error='',scanned=0,total=len(tick),updated=time.time(),signals=[])
+   eligible={x['symbol'] for x in tick}
+   rows={x['symbol']:x for x in state['signals'] if x['symbol'] in eligible and time.time()-x.get('timestamp',0)<180}
+   state.update(error='',scanned=0,total=len(tick),updated=time.time(),signals=list(rows.values()))
    for i in range(0,len(tick),8):
-    with ThreadPoolExecutor(max_workers=4) as pool: rows.extend(x for x in pool.map(scan,tick[i:i+8]) if x)
-    state.update(signals=sorted(rows,key=lambda x:x['score'],reverse=True),scanned=min(i+8,len(tick)),updated=time.time())
+    batch=tick[i:i+8]
+    with ThreadPoolExecutor(max_workers=4) as pool: results=list(pool.map(scan,batch))
+    for item,result in zip(batch,results):
+     rows.pop(item['symbol'],None)
+     if result:rows[result['symbol']]=result
+    state.update(signals=sorted(rows.values(),key=lambda x:x['score'],reverse=True),scanned=min(i+8,len(tick)),updated=time.time())
     time.sleep(1)
-   state.update(signals=sorted(rows,key=lambda x:x['score'],reverse=True),scanned=len(tick),error='',updated=time.time())
+   state.update(signals=sorted(rows.values(),key=lambda x:x['score'],reverse=True),scanned=len(tick),error='',updated=time.time())
   except Exception as e:state.update(error=str(e))
   time.sleep(30)
 @app.get('/api')
@@ -109,10 +127,10 @@ def chart(symbol,tf):
 @app.get('/')
 def home():return '''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI QUANT TRADE PRO</title><style>
 *{box-sizing:border-box}body{background:#101018;color:#eeeaf7;font:14px system-ui;margin:0;padding:14px}header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}h2{font-size:19px;color:#c6a8ff;margin:8px 0}main{display:grid;grid-template-columns:minmax(0,2fr) minmax(280px,1fr);gap:12px}.panel{background:#1b1925;border:1px solid #373044;border-radius:13px;padding:13px;margin-bottom:12px}button,input,select{background:#282335;border:1px solid #51436a;color:#eeeaf7;border-radius:8px;padding:9px;font:inherit}button{cursor:pointer}input{width:130px}.green{color:#8ce7b2}.red{color:#e9a0f4}small{color:#a7a0b7}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:7px;border-bottom:1px solid #373044}article{padding:10px;border-bottom:1px solid #373044;cursor:pointer}article:hover{background:#30273e}svg{width:100%;height:auto;display:block}#rows{max-height:560px;overflow:auto}#status{font-size:12px;color:#a7a0b7}@media(max-width:760px){main{grid-template-columns:1fr}#rows{max-height:420px}}
-</style><header><h2>◈ AI QUANT TRADE PRO</h2><small>MEXC FUTURES · PROFESSIONAL 4.1 · 24h оборот > 400 000 USDT</small></header><p id="status">Подключение...</p><main><section><div class="panel"><input id="symbol" value="SOL_USDT"><select id="tf"><option value="Min1">1m</option><option value="Min5">5m</option><option value="Min15">15m</option><option value="Min60">1h</option><option value="Hour4">4h</option><option value="Day1">1d</option></select> <button id="load">График</button><p id="chartstatus"></p><svg id="chart" viewBox="0 0 600 440"></svg><div id="levels"></div><small>Сигналы сканера: 1m с подтверждением 5m. Другие интервалы — просмотр графика.</small></div></section><aside><div class="panel"><b>СТАТИСТИКА ОБУЧЕНИЯ</b><table><tr><th>TP</th><th>SL</th><th>Win rate</th></tr><tr><td id="wins">—</td><td id="loss">—</td><td id="rate">—</td></tr></table><p id="learning"></p><small>Адаптация после 30 завершённых прогнозов в группе. Локальный журнал может сбрасываться.</small></div><div class="panel"><b>АНАЛИЗ СИГНАЛА</b><p id="analysis">Выберите сигнал справа.</p><small>Алгоритмический анализ EMA/ATR, не генеративный ИИ.</small></div><div class="panel"><b>СВЕЖИЕ СИГНАЛЫ</b><p><input id="q" placeholder="Поиск токена"><select id="side"><option>Все</option><option>LONG</option><option>SHORT</option></select></p><div id="rows"></div></div></aside></main><script>
+</style><header><h2>◈ AI QUANT TRADE PRO</h2><small>MEXC FUTURES · ELITE 5.0 · 24h оборот > 400 000 USDT</small></header><p id="status">Подключение...</p><main><section><div class="panel"><input id="symbol" value="SOL_USDT"><select id="tf"><option value="Min1">1m</option><option value="Min5">5m</option><option value="Min15">15m</option><option value="Min60">1h</option><option value="Hour4">4h</option><option value="Day1">1d</option></select> <button id="load">График</button><p id="chartstatus"></p><svg id="chart" viewBox="0 0 600 440"></svg><div id="levels"></div><small>Сигналы сканера: 1m с подтверждением 5m. Другие интервалы — просмотр графика.</small></div></section><aside><div class="panel"><b>СТАТИСТИКА ОБУЧЕНИЯ</b><table><tr><th>TP</th><th>SL</th><th>Win rate</th></tr><tr><td id="wins">—</td><td id="loss">—</td><td id="rate">—</td></tr></table><p id="learning"></p><small>Адаптация после 30 завершённых прогнозов в группе. Локальный журнал может сбрасываться.</small></div><div class="panel"><b>АНАЛИЗ СИГНАЛА</b><p id="analysis">Выберите сигнал справа.</p><small>Алгоритмический анализ EMA/ATR, не генеративный ИИ.</small></div><div class="panel"><b>СВЕЖИЕ СИГНАЛЫ</b><p><input id="q" placeholder="Поиск токена"><select id="side"><option>Все</option><option>LONG</option><option>SHORT</option></select></p><div id="rows"></div></div></aside></main><script>
 const $=x=>document.getElementById(x),fmt=x=>Number(x).toLocaleString('ru-RU',{maximumSignificantDigits:10});let data=[],selected=null,seq=0;
-function draw(){const root=$('rows');root.replaceChildren();for(const x of data.filter(x=>x.symbol.includes($('q').value.toUpperCase())&&($('side').value==='Все'||x.side===$('side').value))){let a=document.createElement('article');a.textContent=x.symbol+' · '+x.side+' · '+fmt(x.entry)+' · рейтинг '+x.score;a.className=x.side==='LONG'?'green':'red';a.onclick=()=>{selected=x;$('symbol').value=x.symbol;$('tf').value='Min1';load()};root.append(a)}if(!root.children.length)root.textContent='Нет актуальных сигналов'}
-async function load(){let id=++seq,s=$('symbol').value.toUpperCase().replace('/','_'),tf=$('tf').value;if(!s.endsWith('_USDT'))s+='_USDT';$('chartstatus').textContent='Загрузка '+s;$('chart').replaceChildren();$('levels').textContent='';$('analysis').textContent='Нет выбранного актуального сигнала';try{let r=await fetch('/chart/'+encodeURIComponent(s)+'/'+tf),d=await r.json();if(id!==seq)return;if(!r.ok||d.error)throw Error(d.error||'API error');let a=d.close.map((v,i)=>({c:+v,o:+d.open[i],h:+d.high[i],l:+d.low[i]})).slice(-65);if(!a.length)throw Error('Нет свечей');let x=selected&&selected.symbol===s&&tf==='Min1'?selected:null;let prices=a.flatMap(v=>[v.h,v.l]);if(x)prices.push(x.sl,x.tp,x.entry+(x.tp-x.entry)*1.5);let lo=Math.min(...prices),hi=Math.max(...prices),y=v=>390-(v-lo)/(hi-lo||1)*350,svg=$('chart');function el(tag,attrs,text){let e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(let k in attrs)e.setAttribute(k,attrs[k]);if(text)e.textContent=text;svg.append(e)}for(let i=0;i<6;i++){let v=lo+(hi-lo)*i/5;el('line',{x1:0,x2:510,y1:y(v),y2:y(v),stroke:'#393344'});el('text',{x:515,y:y(v)+4,fill:'#bdb5cc','font-size':10},fmt(v))}a.forEach((v,i)=>{let px=8+i*400/a.length,col=v.c>=v.o?'#9ce6bd':'#d38adf';el('line',{x1:px,x2:px,y1:y(v.h),y2:y(v.l),stroke:col});el('rect',{x:px-2,y:Math.min(y(v.o),y(v.c)),width:4,height:Math.max(1,Math.abs(y(v.o)-y(v.c))),fill:col})});if(x){let tp3=x.entry+(x.tp-x.entry)*1.5,tp1=(x.entry+x.tp)/2;for(let [v,col] of [[x.sl,'#a36bd4'],[tp3,'#4da87a']])el('rect',{x:405,y:Math.min(y(v),y(x.entry)),width:100,height:Math.abs(y(v)-y(x.entry)),fill:col,opacity:.22,stroke:col});for(let [name,v,col] of [['SL',x.sl,'#e9a0f4'],['ENTRY',x.entry,'#ffffff'],['TP1',tp1,'#8ce7b2'],['TP2',x.tp,'#8ce7b2'],['TP3',tp3,'#8ce7b2']]){el('line',{x1:405,x2:505,y1:y(v),y2:y(v),stroke:col});el('text',{x:405,y:y(v)-4,fill:col,'font-size':10},name+' '+fmt(v))}$('levels').textContent='Вход '+fmt(x.entry)+' | SL '+fmt(x.sl)+' | TP1 '+fmt(tp1)+' | TP2 '+fmt(x.tp)+' | TP3 '+fmt(tp3);$('analysis').textContent=x.side+' · рейтинг '+x.score+' · RSI '+x.rsi+' · объём x'+x.relative_volume+' · RR 1:2 до TP2. TP1 и TP3 — расчётные уровни, журнал проверяет TP2.'}$('chartstatus').textContent=s+' · '+tf+' · '+fmt(a.at(-1).c)}catch(e){if(id===seq)$('chartstatus').textContent='Ошибка котировок: '+e.message}}
+function draw(){const root=$('rows');root.replaceChildren();for(const x of data.filter(x=>x.symbol.includes($('q').value.toUpperCase())&&($('side').value==='Все'||x.side===$('side').value))){let a=document.createElement('article');a.textContent=x.symbol+' · '+x.side+' · '+fmt(x.entry)+' · рейтинг '+x.score+' · net RR '+x.net_rr;a.className=x.side==='LONG'?'green':'red';a.onclick=()=>{selected=x;$('symbol').value=x.symbol;$('tf').value='Min1';load()};root.append(a)}if(!root.children.length)root.textContent='Нет актуальных сигналов'}
+async function load(){let id=++seq,s=$('symbol').value.toUpperCase().replace('/','_'),tf=$('tf').value;if(!s.endsWith('_USDT'))s+='_USDT';$('chartstatus').textContent='Загрузка '+s;$('chart').replaceChildren();$('levels').textContent='';$('analysis').textContent='Нет выбранного актуального сигнала';try{let r=await fetch('/chart/'+encodeURIComponent(s)+'/'+tf),d=await r.json();if(id!==seq)return;if(!r.ok||d.error)throw Error(d.error||'API error');let a=d.close.map((v,i)=>({c:+v,o:+d.open[i],h:+d.high[i],l:+d.low[i]})).slice(-65);if(!a.length)throw Error('Нет свечей');let x=selected&&selected.symbol===s&&tf==='Min1'?selected:null;let prices=a.flatMap(v=>[v.h,v.l]);if(x)prices.push(x.sl,x.tp,x.entry+(x.tp-x.entry)*1.5);let lo=Math.min(...prices),hi=Math.max(...prices),y=v=>390-(v-lo)/(hi-lo||1)*350,svg=$('chart');function el(tag,attrs,text){let e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(let k in attrs)e.setAttribute(k,attrs[k]);if(text)e.textContent=text;svg.append(e)}for(let i=0;i<6;i++){let v=lo+(hi-lo)*i/5;el('line',{x1:0,x2:510,y1:y(v),y2:y(v),stroke:'#393344'});el('text',{x:515,y:y(v)+4,fill:'#bdb5cc','font-size':10},fmt(v))}a.forEach((v,i)=>{let px=8+i*400/a.length,col=v.c>=v.o?'#9ce6bd':'#d38adf';el('line',{x1:px,x2:px,y1:y(v.h),y2:y(v.l),stroke:col});el('rect',{x:px-2,y:Math.min(y(v.o),y(v.c)),width:4,height:Math.max(1,Math.abs(y(v.o)-y(v.c))),fill:col})});if(x){let tp3=x.entry+(x.tp-x.entry)*1.5,tp1=(x.entry+x.tp)/2;for(let [v,col] of [[x.sl,'#a36bd4'],[tp3,'#4da87a']])el('rect',{x:405,y:Math.min(y(v),y(x.entry)),width:100,height:Math.abs(y(v)-y(x.entry)),fill:col,opacity:.22,stroke:col});for(let [name,v,col] of [['SL',x.sl,'#e9a0f4'],['ENTRY',x.entry,'#ffffff'],['TP1',tp1,'#8ce7b2'],['TP2',x.tp,'#8ce7b2'],['TP3',tp3,'#8ce7b2']]){el('line',{x1:405,x2:505,y1:y(v),y2:y(v),stroke:col});el('text',{x:405,y:y(v)-4,fill:col,'font-size':10},name+' '+fmt(v))}$('levels').textContent='Вход '+fmt(x.entry)+' | SL '+fmt(x.sl)+' | TP1 '+fmt(tp1)+' | TP2 '+fmt(x.tp)+' | TP3 '+fmt(tp3);$('analysis').textContent=x.side+' · рейтинг '+x.score+' · RSI '+x.rsi+' · объём x'+x.relative_volume+' · RR 1:2 до TP2, расчётный net RR '+x.net_rr+'. TP1 и TP3 — расчётные уровни, журнал проверяет TP2.'}$('chartstatus').textContent=s+' · '+tf+' · '+fmt(a.at(-1).c)}catch(e){if(id===seq)$('chartstatus').textContent='Ошибка котировок: '+e.message}}
 async function refresh(){try{let r=await fetch('/api'),d=await r.json();$('status').textContent=d.error||('Сканирование '+d.scanned+'/'+(d.total||d.scanned)+' · '+new Date(d.updated*1000).toLocaleTimeString());data=d.error||Date.now()/1000-d.updated>300?[]:d.signals;let l=d.learning||{},w=l.TP||0,n=l.SL||0;$('wins').textContent=w;$('loss').textContent=n;$('rate').textContent=w+n?(100*w/(w+n)).toFixed(1)+'%':'—';$('learning').textContent='Открыто '+(l.OPEN||0)+' · Неоднозначно '+(l.AMBIGUOUS||0)+' · Истекло '+(l.TIMEOUT||0);draw()}catch(e){$('status').textContent='Нет соединения';data=[];draw()}}$('q').oninput=draw;$('side').onchange=draw;$('load').onclick=()=>{selected=null;load()};$('tf').onchange=load;refresh();load();setInterval(refresh,5000);
 </script></html>'''
 if __name__=='__main__':
