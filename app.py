@@ -37,40 +37,7 @@ def learn(symbol,d,candidate):
      outcome='AMBIGUOUS' if stop and target else 'SL' if stop else 'TP';break
    if not outcome and now>=created+3660:outcome='TIMEOUT' if expected>=created+3600 else 'DATA_GAP'
    if outcome:db.execute("UPDATE journal SET outcome=? WHERE symbol=? AND created=?",(outcome,symbol,created))
-  # New forward-only paper trials; old journal is not mixed with this sample.
-  for created,side,sl,tp,cost in db.execute("SELECT created,side,sl,tp,friction FROM trials WHERE symbol=? AND outcome='OPEN'",(symbol,)).fetchall():
-   expected=created; result=None; pnl=None; entry=None
-   for ts,o,hi,lo,cl in sorted(zip(d['time'],d['open'],d['high'],d['low'],d['close'])):
-    ts=int(ts)
-    if ts<created or ts+60>now:continue
-    if ts!=expected:result='DATA_GAP';break
-    if entry is None:entry=float(o)
-    expected+=60
-    direction=1 if side=='LONG' else -1
-    risk=abs(entry-sl)
-    if risk<=0 or direction*(entry-sl)<=0 or direction*(tp-entry)<=0:result='NO_FILL';break
-    stop=float(lo)<=sl if direction==1 else float(hi)>=sl
-    target=float(hi)>=tp if direction==1 else float(lo)<=tp
-    if stop or target:
-     result='SL' if stop else 'TP'
-     exitprice=min(sl,float(o)) if stop and direction==1 else max(sl,float(o)) if stop else tp
-     pnl=(direction*(exitprice-entry)-cost)/risk;break
-    if expected>=created+3600:
-     result='TIMEOUT';pnl=(direction*(float(cl)-entry)-cost)/risk;break
-   if not result and now>=created+3660:result='DATA_GAP'
-   if result:db.execute("UPDATE trials SET outcome=?,pnl=? WHERE symbol=? AND created=?",(result,pnl,symbol,created))
   if candidate:
-   cohort=candidate['side']+'|'+('highvol' if candidate['relative_volume']>=1.5 else 'normalvol')+'|'+('strong' if candidate['score']>=2 else 'normal')
-   vals=[r[0] for r in db.execute("SELECT pnl FROM trials WHERE cohort=? AND pnl IS NOT NULL ORDER BY created DESC LIMIT 150",(cohort,))]
-   n=len(vals);mean=sum(vals)/n if n else 0
-   local=[r[0] for r in db.execute("SELECT pnl FROM trials WHERE symbol=? AND side=? AND pnl IS NOT NULL ORDER BY created DESC LIMIT 20",(symbol,candidate['side']))]
-   blocked=(n>=30 and mean<=0.15) or (len(local)>=5 and sum(local[:5])/5<0) or (len(vals)>=5 and all(v<0 for v in vals[:5]))
-   candidate.update(cohort=cohort,learning_n=n,expectancy=round(mean,3),validation='VERIFIED' if n>=30 and not blocked else 'EXPERIMENTAL')
-   if not db.execute("SELECT 1 FROM trials WHERE symbol=? AND outcome='OPEN'",(symbol,)).fetchone():
-    db.execute("INSERT OR IGNORE INTO trials VALUES (?,?,?,?,?,?,?,?,?)",(symbol,(now//60+1)*60,candidate['side'],cohort,candidate['sl'],candidate['tp'],candidate['friction'],'OPEN',None))
-   if blocked:
-    db.commit()
-    return None
    bucket=candidate['side']+(' strong' if candidate['score']>=2 else ' normal')
    w,n=db.execute("SELECT COALESCE(SUM(outcome='TP'),0),COUNT(*) FROM journal WHERE bucket=? AND outcome IN ('TP','SL')",(bucket,)).fetchone()
    candidate.update(samples=n,winrate=round(100*w/n,1) if n else None,raw_score=candidate['score'])
@@ -149,9 +116,8 @@ def loop():
 @app.get('/api')
 def api():
  with lock:
-  counts=dict(db.execute("SELECT outcome,COUNT(*) FROM trials GROUP BY outcome").fetchall())
-  n,avg=db.execute('SELECT COUNT(pnl),AVG(pnl) FROM trials').fetchone()
- return jsonify({**state,'signals':[x for x in state['signals'] if time.time()-x.get('timestamp',0)<180],'learning':counts,'training_n':n,'expectancy':avg})
+  counts=dict(db.execute("SELECT outcome,COUNT(*) FROM journal GROUP BY outcome").fetchall())
+ return jsonify({**state,'signals':[x for x in state['signals'] if time.time()-x.get('timestamp',0)<180],'learning':counts})
 @app.get('/chart/<symbol>/<tf>')
 def chart(symbol,tf):
  import re
@@ -160,6 +126,24 @@ def chart(symbol,tf):
  try:
   d=get('kline/'+symbol,{'interval':tf,'start':int(time.time())-seconds*100,'end':int(time.time())})
   return jsonify(d)
+ except Exception as e:return jsonify(error=str(e)),502
+@app.get('/flow/<symbol>')
+def flow(symbol):
+ import re
+ if not re.fullmatch(r'[A-Z0-9]+_USDT',symbol):return jsonify(error='Invalid symbol'),400
+ try:
+  trades=get('deals/'+symbol,{'limit':100})
+  now=time.time()*1000
+  recent=[x for x in trades if 0<=now-float(x['t'])<=60000 and int(x['T']) in (1,2)]
+  sizes=sorted(float(x['v']) for x in recent if float(x['v'])>0)
+  if len(sizes)<20:return jsonify(status='insufficient')
+  median=sizes[len(sizes)//2]
+  large=[x for x in recent if float(x['v'])>=5*median]
+  buy=sum(float(x['v']) for x in large if int(x['T'])==1)
+  sell=sum(float(x['v']) for x in large if int(x['T'])==2)
+  total=sum(sizes)
+  flag='buy' if buy>=.25*total and buy>2*sell else 'sell' if sell>=.25*total and sell>2*buy else 'neutral'
+  return jsonify(status=flag,buy=buy,sell=sell,count=len(recent))
  except Exception as e:return jsonify(error=str(e)),502
 @app.get('/quote/<symbol>')
 def quote(symbol):
@@ -173,12 +157,13 @@ def quote(symbol):
 @app.get('/')
 def home():return '''<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AI QUANT TRADE PRO</title><style>
 *{box-sizing:border-box}body{background:#101018;color:#eeeaf7;font:14px system-ui;margin:0;padding:14px}header{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}h2{font-size:19px;color:#c6a8ff;margin:8px 0}main{display:grid;grid-template-columns:minmax(0,2fr) minmax(280px,1fr);gap:12px}.panel{background:#1b1925;border:1px solid #373044;border-radius:13px;padding:13px;margin-bottom:12px}button,input,select{background:#282335;border:1px solid #51436a;color:#eeeaf7;border-radius:8px;padding:9px;font:inherit}button{cursor:pointer}input{width:130px}.green{color:#8ce7b2}.red{color:#e9a0f4}small{color:#a7a0b7}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:7px;border-bottom:1px solid #373044}article{padding:10px;border-bottom:1px solid #373044;cursor:pointer}article:hover{background:#30273e}svg{width:100%;height:auto;display:block}#rows{max-height:560px;overflow:auto}#status{font-size:12px;color:#a7a0b7}@media(max-width:760px){main{grid-template-columns:1fr}#rows{max-height:420px}}
-</style><header><h2>◈ AI QUANT TRADE PRO</h2><small>MEXC FUTURES · ADAPTIVE 6.1 · 24h оборот > 400 000 USDT</small></header><p id="status">Подключение...</p><main><section><div class="panel"><input id="symbol" value="SOL_USDT"><select id="tf"><option value="Min1">1m</option><option value="Min5">5m</option><option value="Min15">15m</option><option value="Min60">1h</option><option value="Hour4">4h</option><option value="Day1">1d</option></select> <button id="load">График</button><div id="liveprice" style="font-size:30px;font-weight:700;color:#8ce7b2;margin-top:12px">—</div><small id="quotestatus">Ожидание котировки</small><p id="chartstatus"></p><svg id="chart" viewBox="0 0 600 440"></svg><div id="levels"></div><small>Сигналы сканера: 1m с подтверждением 5m. Другие интервалы — просмотр графика.</small></div></section><aside><div class="panel"><b>СТАТИСТИКА ОБУЧЕНИЯ</b><table><tr><th>TP</th><th>SL</th><th>Win rate</th></tr><tr><td id="wins">—</td><td id="loss">—</td><td id="rate">—</td></tr></table><p id="learning"></p><small>До 30 результатов — предварительные виртуальные сигналы. После 30 — допуск при среднем результате > 0,15R. Убыточные группы блокируются. Локальный журнал может сбрасываться.</small></div><div class="panel"><b>АНАЛИЗ СИГНАЛА</b><p id="analysis">Выберите сигнал справа.</p><small>Алгоритмический анализ EMA/ATR, не генеративный ИИ.</small></div><div class="panel"><b>СВЕЖИЕ СИГНАЛЫ</b><p><input id="q" placeholder="Поиск токена"><select id="side"><option>Все</option><option>LONG</option><option>SHORT</option></select></p><div id="rows"></div></div></aside></main><script>
+</style><header><h2>◈ AI QUANT TRADE PRO</h2><small>MEXC FUTURES · ELITE 5.0 · 24h оборот > 400 000 USDT</small></header><p id="status">Подключение...</p><main><section><div class="panel"><input id="symbol" value="SOL_USDT"><select id="tf"><option value="Min1">1m</option><option value="Min5">5m</option><option value="Min15">15m</option><option value="Min60">1h</option><option value="Hour4">4h</option><option value="Day1">1d</option></select> <button id="load">График</button><div id="liveprice" style="font-size:30px;font-weight:700;color:#8ce7b2;margin-top:12px">—</div><div id="whale" style="font-size:18px;margin:8px 0">Активность крупных сделок: —</div><small id="quotestatus">Ожидание котировки</small><p id="chartstatus"></p><svg id="chart" viewBox="0 0 600 440"></svg><div id="levels"></div><small>Сигналы сканера: 1m с подтверждением 5m. Другие интервалы — просмотр графика.</small></div></section><aside><div class="panel"><b>СТАТИСТИКА ОБУЧЕНИЯ</b><table><tr><th>TP</th><th>SL</th><th>Win rate</th></tr><tr><td id="wins">—</td><td id="loss">—</td><td id="rate">—</td></tr></table><p id="learning"></p><small>Адаптация рейтинга после 30 завершённых прогнозов в группе. Локальный журнал может сбрасываться.</small></div><div class="panel"><b>АНАЛИЗ СИГНАЛА</b><p id="analysis">Выберите сигнал справа.</p><small>Алгоритмический анализ EMA/ATR, не генеративный ИИ.</small></div><div class="panel"><b>СВЕЖИЕ СИГНАЛЫ</b><p><input id="q" placeholder="Поиск токена"><select id="side"><option>Все</option><option>LONG</option><option>SHORT</option></select></p><div id="rows"></div></div></aside></main><script>
 const $=x=>document.getElementById(x),fmt=x=>Number(x).toLocaleString('ru-RU',{maximumSignificantDigits:10});let data=[],selected=null,seq=0,chartBusy=false,quoteBusy=false,activeKey='',quoteKey='',lastQuote=null;function marketKey(){let s=$('symbol').value.trim().toUpperCase().replace('/','_');return s.endsWith('_USDT')?s:s+'_USDT'}
-function draw(){const root=$('rows');root.replaceChildren();for(const x of data.filter(x=>x.symbol.includes($('q').value.toUpperCase())&&($('side').value==='Все'||x.side===$('side').value))){let a=document.createElement('article');a.textContent=(x.validation==='VERIFIED'?'★ Подтверждён статистикой · ':'Виртуальный тест · ')+x.symbol+' · '+x.side+' · '+fmt(x.entry)+' · рейтинг '+x.score+' · net RR '+x.net_rr;a.className=x.side==='LONG'?'green':'red';a.onclick=()=>{selected={...x};$('symbol').value=x.symbol;$('tf').value='Min1';load()};root.append(a)}if(!root.children.length)root.textContent='Нет актуальных сигналов'}
+function draw(){const root=$('rows');root.replaceChildren();for(const x of data.filter(x=>x.symbol.includes($('q').value.toUpperCase())&&($('side').value==='Все'||x.side===$('side').value))){let a=document.createElement('article');a.textContent=x.symbol+' · '+x.side+' · '+fmt(x.entry)+' · рейтинг '+x.score+' · net RR '+x.net_rr;a.className=x.side==='LONG'?'green':'red';a.onclick=()=>{selected={...x};$('symbol').value=x.symbol;$('tf').value='Min1';load()};root.append(a)}if(!root.children.length)root.textContent='Нет актуальных сигналов'}
 async function load(){if(chartBusy)return;chartBusy=true;let id=++seq,s=$('symbol').value.toUpperCase().replace('/','_'),tf=$('tf').value;if(!s.endsWith('_USDT'))s+='_USDT';let key=s+'/'+tf;if(activeKey!==key){activeKey=key;$('chartstatus').textContent='Загрузка '+s;$('chart').replaceChildren();$('levels').textContent='';$('analysis').textContent='Нет выбранного сигнала';}try{let r=await fetch('/chart/'+encodeURIComponent(s)+'/'+tf),d=await r.json();if(id!==seq||marketKey()!==s||$('tf').value!==tf)return;if(!r.ok||d.error)throw Error(d.error||'API error');let a=d.close.map((v,i)=>({c:+v,o:+d.open[i],h:+d.high[i],l:+d.low[i]})).slice(-65);if(!a.length)throw Error('Нет свечей');let x=selected&&selected.symbol===s?selected:null;let prices=a.flatMap(v=>[v.h,v.l]);if(x)prices.push(x.sl,x.tp,x.entry+(x.tp-x.entry)*1.5);let lo=Math.min(...prices),hi=Math.max(...prices),y=v=>390-(v-lo)/(hi-lo||1)*350,svg=$('chart');svg.replaceChildren();function el(tag,attrs,text){let e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(let k in attrs)e.setAttribute(k,attrs[k]);if(text)e.textContent=text;svg.append(e)}for(let i=0;i<6;i++){let v=lo+(hi-lo)*i/5;el('line',{x1:0,x2:510,y1:y(v),y2:y(v),stroke:'#393344'});el('text',{x:515,y:y(v)+4,fill:'#bdb5cc','font-size':10},fmt(v))}a.forEach((v,i)=>{let px=8+i*400/a.length,col=v.c>=v.o?'#9ce6bd':'#d38adf';el('line',{x1:px,x2:px,y1:y(v.h),y2:y(v.l),stroke:col});el('rect',{x:px-2,y:Math.min(y(v.o),y(v.c)),width:4,height:Math.max(1,Math.abs(y(v.o)-y(v.c))),fill:col})});if(!x){$('levels').textContent='';$('analysis').textContent='Нет выбранного сигнала';}if(x){let tp3=x.entry+(x.tp-x.entry)*1.5,tp1=(x.entry+x.tp)/2;for(let [v,col] of [[x.sl,'#a36bd4'],[tp3,'#4da87a']])el('rect',{x:405,y:Math.min(y(v),y(x.entry)),width:100,height:Math.abs(y(v)-y(x.entry)),fill:col,opacity:.22,stroke:col});for(let [name,v,col] of [['SL',x.sl,'#e9a0f4'],['ENTRY',x.entry,'#ffffff'],['TP1',tp1,'#8ce7b2'],['TP2',x.tp,'#8ce7b2'],['TP3',tp3,'#8ce7b2']]){el('line',{x1:405,x2:505,y1:y(v),y2:y(v),stroke:col});el('text',{x:405,y:y(v)-4,fill:col,'font-size':10},name+' '+fmt(v))}$('levels').textContent='Вход '+fmt(x.entry)+' | SL '+fmt(x.sl)+' | TP1 '+fmt(tp1)+' | TP2 '+fmt(x.tp)+' | TP3 '+fmt(tp3);$('analysis').textContent=x.side+' · рейтинг '+x.score+' · RSI '+x.rsi+' · объём x'+x.relative_volume+' · RR 1:2 до TP2, расчётный net RR '+x.net_rr+'. TP1 и TP3 — расчётные уровни, журнал проверяет TP2.'}$('chartstatus').textContent=s+' · '+tf+' · '+fmt(a.at(-1).c)}catch(e){if(id===seq)$('chartstatus').textContent='График не обновлён: '+e.message}finally{chartBusy=false}}
 async function refresh(){try{let r=await fetch('/api'),d=await r.json();$('status').textContent=d.error||('Сканирование '+d.scanned+'/'+(d.total||d.scanned)+' · '+new Date(d.updated*1000).toLocaleTimeString());data=d.error||Date.now()/1000-d.updated>300?[]:d.signals;let l=d.learning||{},w=l.TP||0,n=l.SL||0;$('wins').textContent=w;$('loss').textContent=n;$('rate').textContent=w+n?(100*w/(w+n)).toFixed(1)+'%':'—';$('learning').textContent='Открыто '+(l.OPEN||0)+' · Неоднозначно '+(l.AMBIGUOUS||0)+' · Истекло '+(l.TIMEOUT||0)+' · Обучено '+(d.training_n||0)+' · Средний net R '+(d.expectancy==null?'—':d.expectancy.toFixed(2));draw()}catch(e){$('status').textContent='Нет соединения';data=[];draw()}}$('q').oninput=draw;$('side').onchange=draw;$('load').onclick=()=>{selected=null;load()};$('tf').onchange=load;async function quote(){let s=marketKey();if(quoteKey!==s){quoteKey=s;lastQuote=null;$('liveprice').textContent='—';$('quotestatus').textContent='Ожидание котировки '+s}if(quoteBusy)return;quoteBusy=true;try{let r=await fetch('/quote/'+encodeURIComponent(s),{cache:'no-store'}),d=await r.json();if(marketKey()!==s)return;if(!r.ok||!Number.isFinite(d.price)||d.price<=0)throw Error('Нет цены');$('liveprice').textContent=fmt(d.price)+' USDT';$('liveprice').style.color=lastQuote!==null&&d.price<lastQuote?'#e9a0f4':'#8ce7b2';lastQuote=d.price;$('quotestatus').textContent='Получено '+new Date(d.received*1000).toLocaleTimeString()}catch(e){if(marketKey()===s)$('quotestatus').textContent='Котировка не обновлена; последняя цена может быть устаревшей'}finally{quoteBusy=false}}
-refresh();load();quote();setInterval(refresh,5000);setInterval(()=>{quote();load()},1000);
+let flowBusy=false;async function flow(){if(flowBusy)return;flowBusy=true;let s=marketKey();try{let r=await fetch('/flow/'+encodeURIComponent(s),{cache:'no-store'}),d=await r.json();if(marketKey()!==s)return;let e=$('whale');e.style.color=d.status==='buy'?'#facc15':d.status==='sell'?'#60a5fa':'#a7a0b7';e.textContent=d.status==='buy'?'★ Крупные агрессивные покупки':d.status==='sell'?'★ Крупные агрессивные продажи':d.status==='neutral'?'Нет выраженного дисбаланса крупных сделок':'Недостаточно данных о крупных сделках'}catch(e){$('whale').textContent='Данные крупных сделок недоступны'}finally{flowBusy=false}}
+flow();setInterval(flow,5000);refresh();load();quote();setInterval(refresh,5000);setInterval(()=>{quote();load()},1000);
 </script></html>'''
 if __name__=='__main__':
  threading.Thread(target=loop,daemon=True).start()
