@@ -20,17 +20,18 @@ db.commit()
 def learn(symbol,d,candidate):
  now=int(time.time())
  with lock:
-  pending=db.execute("SELECT created,side,sl,tp FROM journal WHERE symbol=? AND outcome='OPEN'",(symbol,)).fetchall()
-  candles=sorted(zip(d['time'],d['high'],d['low']))
-  for created,side,sl,tp in pending:
+  pending=db.execute("SELECT created,side,sl,tp,entry FROM journal WHERE symbol=? AND outcome='OPEN'",(symbol,)).fetchall()
+  candles=sorted(zip(d['time'],d['high'],d['low'],d['open']))
+  for created,side,sl,tp,entry in pending:
    outcome=None
    expected=created
-   for ts,hi,lo in candles:
+   for ts,hi,lo,op in candles:
     ts=int(ts);hi=float(hi);lo=float(lo)
     if ts<created or ts+60>now:continue
     if ts>=created+3600:outcome='TIMEOUT';break
     if ts!=expected:outcome='DATA_GAP';break
     expected+=60
+    if ts==created and not (lo<=entry<=hi):outcome='NO_FILL';break
     stop=lo<=sl if side=='LONG' else hi>=sl
     target=hi>=tp if side=='LONG' else lo<=tp
     if stop or target:
@@ -115,6 +116,11 @@ def scan(t):
   avgvol=sum(x[5] for x in candles[-21:-1])/20
   rv=candles[-1][5]/avgvol if avgvol>0 else 0
   if rv<0.8:return None
+  # Avoid chasing extended impulses; require a directional close.
+  if abs(p-e9)>1.25*atr:return None
+  last=candles[-1]
+  if side*(last[4]-last[1])<=0:return None
+  if side*(p-a[-2])>1.5*atr:return None
   # Refresh ticker for the individual candidate, not the start of a long market sweep.
   fresh=get('ticker',{'symbol':s})
   if isinstance(fresh,list):fresh=next((x for x in fresh if x.get('symbol')==s),{})
