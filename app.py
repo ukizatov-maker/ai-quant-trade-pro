@@ -111,7 +111,8 @@ def scan_impl(t):
   p=a[-1]; atr=sum(max(h[i]-l[i],abs(h[i]-a[i-1]),abs(l[i]-a[i-1])) for i in range(len(a)-14,len(a)))/14
   if not p or not atr or atr/p>.02 or abs(a[-1]-a[-2])>3*atr:scan_local.reason='volatility';return None
   e9,e21,e50=[ema(a,n) for n in (9,21,50)]
-  side=1 if e9>e21>e50 and p>e9 else -1 if e9<e21<e50 and p<e9 else 0
+  # Permit early trend continuation after a pullback, with 5m confirmation below.
+  side=1 if e9>e21 and p>e9 and (e21>e50 or e9>ema(a[:-3],9)) else -1 if e9<e21 and p<e9 and (e21<e50 or e9<ema(a[:-3],9)) else 0
   if not side:scan_local.reason='trend';return None
   # Confirm direction on aggregated closed five-minute candles.
   groups={}
@@ -121,10 +122,11 @@ def scan_impl(t):
   changes=[a[i]-a[i-1] for i in range(len(a)-14,len(a))]
   up=sum(max(0,x) for x in changes);down=sum(max(0,-x) for x in changes)
   rsi=100*up/(up+down) if up+down else 50
-  if not (52<=rsi<=75 if side==1 else 25<=rsi<=48):scan_local.reason='rsi';return None
+  if not (50<=rsi<=75 if side==1 else 25<=rsi<=50):scan_local.reason='rsi';return None
   avgvol=sum(x[5] for x in candles[-21:-1])/20
   rv=candles[-1][5]/avgvol if avgvol>0 else 0
-  if rv<0.75:scan_local.reason='volume';return None
+  recent_rv=sum(x[5] for x in candles[-3:])/(3*avgvol) if avgvol>0 else 0
+  if rv<0.75 and (rv<0.4 or recent_rv<0.9):scan_local.reason='volume';return None
   # Avoid chasing extended impulses; require a directional close.
   if abs(p-e9)>1.6*atr:scan_local.reason='extended';return None
   last=candles[-1]
